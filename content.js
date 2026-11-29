@@ -1643,7 +1643,7 @@ window.addEventListener("focus", () => { if (!disabled) { try { fullPass(); } ca
 // in-place change is seen above, so the VAR changes are also re-checked now and then.
 setInterval(() => {
   if (disabled || document.hidden) return;
-  try { autoVarScan(); varApplyAll(); fixResultLetters(); addCupFormOptions(); claimPending(); addShirts(); eloTrack(); eloPage(); updateAggregate(); } catch (e) {}
+  try { autoVarScan(); varApplyAll(); fixResultLetters(); addCupFormOptions(); claimPending(); addShirts(); eloTrack(); eloPage(); updateAggregate(); careerDecorate(); } catch (e) {}
 }, 1000);
 
 // ---------- options per cup / per quick match ----------
@@ -3253,6 +3253,7 @@ const FEATURES = [
   ["logos", "Club logos and nation flags", "The real crests and flags."],
   ["details", "Stadium, manager, captain and referee", "Stadium with place, manager line, captain armband, referee."],
   ["cards", "Coach and bench cards, suspensions", "Cards for managers and unused substitutes, and the bans that follow. (Coach cards need the manager line above.)"],
+  ["career", "Career and manager mode", "Keeps player and team results of finished matches for the Career page (menu on the left)."],
   ["elo", "Track Elo ratings", "Keeps the results of finished matches for the Elo ratings page (menu on the left)."],
   ["shirts", "Shirts in the lineups", "A shirt before every player in the lineup lists (the real kit colours when Wikipedia has them)."],
   ["var", "VAR checks and decisions", "VAR reviews, cancelled goals and cards, and the matching changes in standings and stats."],
@@ -3656,13 +3657,14 @@ async function eloFetchMatch(hash, href, shown, cup, seq) {
   const sm = shown && /^(\d+)-(\d+)$/.exec(shown);
   if (sm && (+sm[1] !== hg || +sm[2] !== ag)) return null; // still being played: look again soon
   const hn = stripTag(names.H), an = stripTag(names.A);
+  const car = featureOn("career") ? careerRec(html, hash, hn, an, events) : null;
   const pm = /"penaltiesH"\s*:\s*(\d+)\s*,\s*"penaltiesA"\s*:\s*(\d+)/.exec(html);
   const mt = /"matchType"\s*:\s*"(\w+)"/.exec(html);
   const st = /matchday-indicator[^>]*>\s*([^<]*?)\s*</.exec(html);
   return {
     h: hash, hn, an, hg, ag, vh: 0, va: 0,
     ph: pm ? +pm[1] : 0, pa: pm ? +pm[2] : 0, mt: mt ? mt[1] : "", st: st ? st[1] : "",
-    cup: cup || "", nat: !!nationCode(hn) && !!nationCode(an), seq, t: Date.now(),
+    cup: cup || "", nat: !!nationCode(hn) && !!nationCode(an), seq, t: Date.now(), car,
   };
 }
 
@@ -3681,7 +3683,7 @@ function eloQueueLinks(root, cup, jobs) {
     const m = /\/match\/([0-9a-f]{8,})\//.exec(a.getAttribute("href") || "");
     if (!m) return;
     const hash = m[1];
-    if (eloMatches[hash] || eloIgnored[hash] || eloBusy.has(hash) || (eloRetry.get(hash) || 0) > Date.now() || jobs.some((j) => j[0] === hash)) return;
+    if (!eloNeed(hash) || eloBusy.has(hash) || (eloRetry.get(hash) || 0) > Date.now() || jobs.some((j) => j[0] === hash)) return;
     const shown = eloShown(a);
     if (shown === null) return;
     jobs.push([hash, a.getAttribute("href"), shown, cup]);
@@ -3731,27 +3733,33 @@ async function eloCrawl(jobs) {
 
 let eloLastCrawl = 0;
 function eloTrack() {
-  if (disabled || !eloLoaded || !featureOn("elo")) return;
+  if (disabled || !eloLoaded || !careerLoaded || (!featureOn("elo") && !featureOn("career"))) return;
   const jobs = [];
   const cup = eloCupId();
   eloQueueLinks(document, cup, jobs);
   eloNoteCups(document);
   // the match page being watched counts once it says the match is over
   const own = pageHash();
-  if (own && /match finished/i.test(document.body.textContent || "") && !eloMatches[own] && !eloIgnored[own] && !eloBusy.has(own)) jobs.push([own, location.pathname, "", cup]);
+  if (own && /match finished/i.test(document.body.textContent || "") && eloNeed(own) && !eloBusy.has(own)) jobs.push([own, location.pathname, "", cup]);
   const run = () => {
     const base = Date.now() * 1000;
     jobs.splice(0, Math.max(0, 6 - eloBusy.size)).forEach(([hash, href, shown, c], i) => {
-      if (eloBusy.has(hash) || eloMatches[hash] || eloIgnored[hash]) return;
+      if (eloBusy.has(hash) || !eloNeed(hash)) return;
       eloBusy.add(hash);
       eloFetchMatch(hash, href, shown, c, base + i)
         .then((rec) => {
           if (!rec) { eloRetry.set(hash, Date.now() + 4000); return; }
           // the in-memory list is the one source (reading the store here would let two matches
           // that finish together overwrite each other); other tabs arrive through onChanged
-          if (!eloMatches[hash]) eloMatches[hash] = rec;
-          eloSave();
-          eloRefreshPage();
+          const car = rec.car;
+          delete rec.car;
+          if (featureOn("elo") && !eloIgnored[hash] && !eloMatches[hash]) { eloMatches[hash] = rec; eloSave(); eloRefreshPage(); }
+          if (car && featureOn("career") && !careerMatches[hash]) {
+            car.st = rec.st;
+            careerMatches[hash] = car;
+            careerSave();
+            careerRefresh();
+          }
         })
         .catch(() => eloRetry.set(hash, Date.now() + 8000))
         .then(() => eloBusy.delete(hash));
@@ -3762,6 +3770,7 @@ function eloTrack() {
     eloLastCrawl = Date.now();
     eloCrawl(jobs).then(run);
   }
+  if (!featureOn("elo")) return;
   // a goal the VAR cancelled lowers the score the rating is based on
   let changed = false;
   const vg = featureOn("var") ? loadVarGoals() : {};
@@ -3813,11 +3822,23 @@ function addEloLink() {
   const nations = menu.querySelector('a[href="/nations"]');
   if (nations) nations.insertAdjacentElement("afterend", a);
   else menu.appendChild(a);
+  const c = eloEl("a", "nav-link paragraph-1");
+  c.id = "ms-career-link";
+  c.href = "/home#ms-career";
+  const ci = eloEl("div", "nav-link-icon");
+  ci.appendChild(eloEl("i", "fas fa-user-tie"));
+  c.append(ci, document.createTextNode(" Career mode"));
+  c.addEventListener("click", (e) => {
+    if (location.pathname === "/home") { e.preventDefault(); location.hash = "ms-career"; eloPage(); }
+  });
+  a.insertAdjacentElement("afterend", c);
 }
 
 function eloPage() {
   if (disabled) return;
   addEloLink();
+  if (location.hash === "#ms-career") { careerPage(); return; }
+  if (document.getElementById("ms-career-page")) { location.reload(); return; }
   const on = location.hash === "#ms-elo";
   const here = document.getElementById("ms-elo-page");
   if (!on) { if (here) location.reload(); return; }
@@ -4003,3 +4024,564 @@ function eloSaveCfg() {
   try { chrome.storage.local.set({ [ELO_CFG_KEY]: eloCfg }); } catch (e) {}
 }
 window.addEventListener("hashchange", () => { try { eloPage(); } catch (e) {} });
+
+
+// ---------- Career mode: player careers and manager mode ----------
+// From every finished match the extension keeps the players' lines (minutes, goals, assists,
+// cards, match rating) and the result. The Career page builds a player career (seasons, clubs,
+// trophies) and a manager record (per cup, streaks, trophies) from them, for the players and
+// teams you follow (star in the lineups, button on team names, or the lists on the page).
+const CAR_KEY = "msCareerMatches";
+const CAR_CFG_KEY = "msCareerCfg";
+let careerMatches = {}, careerCfg = { players: [], teams: [], tab: "player", pSel: "", tSel: "" }, careerLoaded = 0;
+const careerIgnored = {};
+try {
+  chrome.storage.local.get([CAR_KEY, CAR_CFG_KEY], (r) => {
+    careerMatches = (r && r[CAR_KEY]) || {};
+    careerCfg = Object.assign(careerCfg, (r && r[CAR_CFG_KEY]) || {});
+    careerLoaded = 1;
+  });
+  chrome.storage.onChanged.addListener((ch, area) => {
+    if (area === "local" && ch[CAR_KEY]) { careerMatches = ch[CAR_KEY].newValue || {}; careerRefresh(); }
+  });
+} catch (e) { careerLoaded = 1; }
+function careerSave() { try { chrome.storage.local.set({ [CAR_KEY]: careerMatches }); } catch (e) {} }
+function careerSaveCfg() { try { chrome.storage.local.set({ [CAR_CFG_KEY]: careerCfg }); } catch (e) {} }
+
+// does a match still have to be read (for the Elo ratings and/or the career data)?
+function eloNeed(hash) {
+  return (featureOn("elo") && !eloMatches[hash] && !eloIgnored[hash]) || (featureOn("career") && !careerMatches[hash] && !careerIgnored[hash]);
+}
+
+// a JSON value that starts at index s of the page text
+function jsonAt(html, s, open) {
+  const close = open === "{" ? "}" : "]";
+  if (html[s] !== open) return null;
+  let depth = 0, inStr = false, j = s;
+  for (; j < html.length; j++) {
+    const c = html[j];
+    if (inStr) { if (c === "\\") j++; else if (c === '"') inStr = false; }
+    else if (c === '"') inStr = true;
+    else if (c === open) depth++;
+    else if (c === close && --depth === 0) break;
+  }
+  try { return JSON.parse(html.slice(s, j + 1)); } catch (e) { return null; }
+}
+
+// the career record of one match, from the data the match page carries
+// player rows: [id, name, team, position, started, minutes, rating, goals, assists, yellow, red, own goals]
+function careerRec(html, hash, hn, an, events) {
+  const mi = html.indexOf("let matchDetails = ");
+  const md = mi >= 0 ? jsonAt(html, mi + 19, "{") : null;
+  if (!md) return null;
+  const ci = html.indexOf("let cupInfo = ");
+  const cup = ci >= 0 ? jsonAt(html, ci + 14, "{") : null;
+  let players = [];
+  for (let pi = html.indexOf("teamPlayers = [{"); pi >= 0; pi = html.indexOf("teamPlayers = [{", pi + 10)) {
+    const a = jsonAt(html, pi + 14, "[");
+    if (a && a.length && a[0].player_id) { players = a; break; }
+  }
+  const st = { g: {}, a: {}, yc: {}, rc: {}, og: {} };
+  const bump = (o, id) => { if (id) o[id] = (o[id] || 0) + 1; };
+  const tname = {};
+  for (const e of events) {
+    if (e.team_id && e.team_name) tname[e.team_id] = stripTag(e.team_name);
+    if (e.event === "goal" && e.penalties_info == null) { bump(st.g, e.player_id); bump(st.a, e.assisting_player_id); }
+    else if (e.event === "ownGoal") bump(st.og, e.player_id);
+    else if (e.event === "foulYellow") bump(st.yc, e.player_id);
+    else if (e.event === "foulRed") bump(st.rc, e.player_id);
+  }
+  if (md.homeTeamId) tname[md.homeTeamId] = tname[md.homeTeamId] || hn;
+  if (md.awayTeamId) tname[md.awayTeamId] = tname[md.awayTeamId] || an;
+  const rows = players.filter((p) => (p.minutes_played || 0) > 0 || p.starting_bool).map((p) => [
+    p.player_id, p.player_name, tname[p.team_id] || p.team || "", p.position || "", p.starting_bool ? 1 : 0,
+    p.minutes_played | 0, Math.round((+p.match_rating || 0) * 10) / 10,
+    st.g[p.player_id] || 0, st.a[p.player_id] || 0, st.yc[p.player_id] || 0, st.rc[p.player_id] || 0, st.og[p.player_id] || 0,
+  ]);
+  const f1 = /homeTeamGoalsFirstMatch\s*=\s*(\d+)/.exec(html), f2 = /awayTeamGoalsFirstMatch\s*=\s*(\d+)/.exec(html);
+  return {
+    h: hash, d: md.date || "", cid: md.cupId ? String(md.cupId) : "", cn: cup ? cup.name : "", ct: cup ? cup.type : "",
+    mt: md.matchType || "", v: md.version || 0, nat: md.clubs_are_nations ? 1 : 0,
+    hn, an, hg: +md.goalsH || 0, ag: +md.goalsA || 0, ph: +md.penaltiesH || 0, pa: +md.penaltiesA || 0,
+    f: f1 && f2 ? [+f1[1], +f2[1]] : null, st: "", p: rows,
+  };
+}
+
+const careerNorm = (x) => cleanName(x || "").toLowerCase();
+const careerSeason = (v) => (v ? (1999 + v) + "-" + String(2000 + v).slice(2) : "");
+const careerCapName = (n) => n || "?";
+
+// the match with the VAR decisions applied (goals, assists and cards that were cancelled)
+function careerAdjust(m, vg) {
+  const v = vg && vg[m.h];
+  if (!v) return m;
+  const c = Object.assign({}, m, { hg: Math.max(0, m.hg - (v.home || 0)), ag: Math.max(0, m.ag - (v.away || 0)) });
+  c.p = m.p.map((r) => r.slice());
+  const dec = (list, idx) => (list || []).forEach((x) => {
+    const n = careerNorm(x.p), last = n.split(" ").pop();
+    const r = c.p.find((q) => careerNorm(q[1]) === n) || c.p.find((q) => careerNorm(q[1]).split(" ").pop() === last);
+    if (r && r[idx] > 0) r[idx]--;
+  });
+  dec(v.scorers, 7); dec(v.assists, 8); dec(v.yellows, 9); dec(v.reds, 10);
+  return c;
+}
+function careerList() {
+  const vg = featureOn("var") ? loadVarGoals() : {};
+  return Object.values(careerMatches).map((m) => careerAdjust(m, vg)).sort((a, b) => (a.d < b.d ? -1 : a.d > b.d ? 1 : 0));
+}
+
+const CAR_FINAL = /(^|[\s,])finals?($|[\s,])/i;
+const careerIsFinal = (m) => CAR_FINAL.test(m.st || "") && !/semi|quarter|third|play/i.test(m.st || "") && /knock/i.test(m.ct || "");
+function careerStageRank(st) {
+  st = st || "";
+  if (/semi/i.test(st)) return [6, "Semi-finals"];
+  if (/third/i.test(st)) return [6, "Third-place play-off"];
+  if (CAR_FINAL.test(st)) return [7, "Final"];
+  if (/quarter/i.test(st)) return [5, "Quarter-finals"];
+  if (/round of 16|last 16/i.test(st)) return [4, "Round of 16"];
+  if (/round of 32|last 32/i.test(st)) return [3, "Round of 32"];
+  if (/round of 64/i.test(st)) return [2, "Round of 64"];
+  if (/play-?off|knock|round/i.test(st)) return [3, st.replace(/,.*$/, "")];
+  return [1, "Group / league stage"];
+}
+// the team that won a final (aggregate for a second leg, then penalties)
+function careerWinner(m) {
+  let h = m.hg, a = m.ag;
+  if (m.mt === "doubleMatchTwo" && m.f) { h += m.f[1]; a += m.f[0]; }
+  if (h !== a) return h > a ? m.hn : m.an;
+  if (m.ph !== m.pa) return m.ph > m.pa ? m.hn : m.an;
+  return "";
+}
+// trophies: Map "cupId|team" -> { cup, season, team }
+function careerTrophies(list) {
+  const out = new Map();
+  for (const m of list) {
+    if (!m.cid || !careerIsFinal(m)) continue;
+    if (m.mt === "doubleMatchOne") continue;
+    const w = careerWinner(m);
+    if (w) out.set(m.cid + "|" + w, { cup: m.cn || "Cup " + m.cid, season: careerSeason(m.v), team: w, d: m.d });
+  }
+  return out;
+}
+
+// ----- numbers for one player -----
+function careerPlayerStats(pid, list) {
+  const rows = [];
+  for (const m of list) { const r = m.p.find((q) => q[0] === pid); if (r) rows.push({ m, r }); }
+  const sum = (arr, f) => arr.reduce((t, x) => t + f(x), 0);
+  const mk = (arr) => {
+    const rated = arr.filter((x) => x.r[6] > 0);
+    return {
+      apps: arr.length, starts: sum(arr, (x) => x.r[4]), min: sum(arr, (x) => x.r[5]),
+      g: sum(arr, (x) => x.r[7]), a: sum(arr, (x) => x.r[8]), yc: sum(arr, (x) => x.r[9]), rc: sum(arr, (x) => x.r[10]), og: sum(arr, (x) => x.r[11]),
+      avg: rated.length ? sum(rated, (x) => x.r[6]) / rated.length : 0,
+      motm: arr.filter((x) => x.r[6] > 0 && x.r[6] >= Math.max(...x.m.p.map((q) => q[6]))).length,
+    };
+  };
+  const seasons = new Map();
+  for (const x of rows) {
+    const k = x.m.v + "|" + x.r[2];
+    if (!seasons.has(k)) seasons.set(k, { v: x.m.v, team: x.r[2], rows: [] });
+    seasons.get(k).rows.push(x);
+  }
+  const bySeason = [...seasons.values()].sort((a, b) => b.v - a.v).map((s0) => Object.assign({ v: s0.v, team: s0.team }, mk(s0.rows)));
+  // clubs in the order he played for them
+  const clubs = [];
+  for (const x of rows) {
+    const last = clubs[clubs.length - 1];
+    if (last && last.team === x.r[2]) { last.to = x.m.d; last.apps++; }
+    else clubs.push({ team: x.r[2], from: x.m.d, to: x.m.d, apps: 1 });
+  }
+  const tro = careerTrophies(list);
+  const won = [];
+  const seen = new Set();
+  for (const x of rows) {
+    const k = x.m.cid + "|" + x.r[2];
+    if (x.m.cid && tro.has(k) && !seen.has(k)) { seen.add(k); won.push(tro.get(k)); }
+  }
+  const last = rows[rows.length - 1];
+  return { rows, total: mk(rows), bySeason, clubs, trophies: won, name: last ? last.r[1] : "", team: last ? last.r[2] : "", pos: last ? last.r[3] : "" };
+}
+
+// ----- numbers for one team (manager mode) -----
+function careerTeamStats(team, list) {
+  const mine = list.filter((m) => m.hn === team || m.an === team);
+  const res = [];
+  const cups = new Map();
+  const tro = careerTrophies(list);
+  const tot = { p: 0, w: 0, d: 0, l: 0, gf: 0, ga: 0 };
+  let curU = 0, bestU = 0, curW = 0, bestW = 0, bigW = null, bigL = null;
+  for (const m of mine) {
+    const home = m.hn === team;
+    const gf = home ? m.hg : m.ag, ga = home ? m.ag : m.hg;
+    const shoot = gf === ga && m.ph !== m.pa && m.mt !== "doubleMatchTwo";
+    const r = gf > ga ? "W" : gf < ga ? "L" : "D";
+    res.push({ m, home, gf, ga, r, shoot, penWin: shoot && (home ? m.ph > m.pa : m.pa > m.ph), opp: home ? m.an : m.hn });
+    tot.p++; tot[r.toLowerCase()]++; tot.gf += gf; tot.ga += ga;
+    curU = r === "L" ? 0 : curU + 1; bestU = Math.max(bestU, curU);
+    curW = r === "W" ? curW + 1 : 0; bestW = Math.max(bestW, curW);
+    if (r === "W" && (!bigW || gf - ga > bigW.gf - bigW.ga)) bigW = { gf, ga, opp: home ? m.an : m.hn };
+    if (r === "L" && (!bigL || ga - gf > bigL.ga - bigL.gf)) bigL = { gf, ga, opp: home ? m.an : m.hn };
+    const key = m.cid || "quick";
+    if (!cups.has(key)) cups.set(key, { cid: m.cid, name: m.cn || "Quick matches", v: m.v, p: 0, w: 0, d: 0, l: 0, gf: 0, ga: 0, rank: 0, stage: "" });
+    const c = cups.get(key);
+    c.p++; c[r.toLowerCase()]++; c.gf += gf; c.ga += ga;
+    const sr = m.cid ? careerStageRank(m.st) : [0, ""];
+    if (sr[0] > c.rank) { c.rank = sr[0]; c.stage = sr[1]; }
+    if (careerIsFinal(m)) c.final = true;
+  }
+  const cupRows = [...cups.values()].sort((a, b) => b.v - a.v || (b.cid || 0) - (a.cid || 0)).map((c) => {
+    const t = c.cid && tro.get(c.cid + "|" + team);
+    c.result = t ? "Winner" : c.final ? "Runner-up" : c.stage || "";
+    c.trophy = !!t;
+    return c;
+  });
+  const form = res.slice(-5).map((x) => x.r).join("");
+  return { res, tot, cupRows, bestU, bestW, bigW, bigL, form, trophies: cupRows.filter((c) => c.trophy), cur: { unbeaten: curU, wins: curW } };
+}
+
+// all players / teams the saved matches know
+function careerIndex(list) {
+  const players = new Map(), teams = new Map();
+  for (const m of list) {
+    [m.hn, m.an].forEach((t) => { if (t) teams.set(t, (teams.get(t) || 0) + 1); });
+    for (const r of m.p) {
+      if (!r[0]) continue;
+      const p = players.get(r[0]) || { id: r[0], name: r[1], team: r[2], g: 0, a: 0, apps: 0, rate: 0, rn: 0 };
+      p.name = r[1]; p.team = r[2]; p.apps++; p.g += r[7]; p.a += r[8];
+      if (r[6] > 0) { p.rate += r[6]; p.rn++; }
+      players.set(r[0], p);
+    }
+  }
+  return { players, teams };
+}
+
+// ----- follow buttons on the site -----
+function careerFollowBtn(on, label) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "ms-follow";
+  b.style.cssText = "border:0;background:transparent;cursor:pointer;padding:0 4px;font-size:" + (label ? "12px" : "14px") + ";line-height:1;color:#f0a500;";
+  b.textContent = (on ? "★" : "☆") + (label ? " " + (on ? "Managing" : "Manage") : "");
+  b.title = on ? "Stop following" : "Follow in Career mode";
+  return b;
+}
+function careerToggleTeam(name) {
+  const i = careerCfg.teams.indexOf(name);
+  if (i >= 0) careerCfg.teams.splice(i, 1); else { careerCfg.teams.push(name); careerCfg.tSel = name; }
+  careerSaveCfg();
+}
+function careerTogglePlayer(id, name) {
+  const i = careerCfg.players.findIndex((p) => p.id === id);
+  if (i >= 0) careerCfg.players.splice(i, 1); else { careerCfg.players.push({ id, name }); careerCfg.pSel = id; }
+  careerSaveCfg();
+}
+let careerPageData = { n: -1, players: [] };
+function careerPagePlayers() {
+  if (careerPageData.n === document.scripts.length) return careerPageData.players;
+  let players = [];
+  scan: for (const sc of document.scripts) {
+    const t = sc.textContent || "";
+    for (let pi = t.indexOf("teamPlayers = [{"); pi >= 0; pi = t.indexOf("teamPlayers = [{", pi + 10)) {
+      const a = jsonAt(t, pi + 14, "[");
+      if (a && a.length && a[0].player_id) { players = a; break scan; }
+    }
+  }
+  careerPageData = { n: document.scripts.length, players };
+  return players;
+}
+function careerDecorate() {
+  if (disabled || !careerLoaded || !featureOn("career")) return;
+  // teams: the names over the crests on a match page and the title of a team page
+  const targets = [];
+  const label = (el) => { const c = el.cloneNode(true); c.querySelectorAll(".ms-follow").forEach((x) => x.remove()); return cleanName(c.textContent); };
+  document.querySelectorAll(".home-team-name, .away-team-name").forEach((el) => targets.push([el, label(el)]));
+  if (/^\/(team|nation)s?\/\d+/.test(location.pathname)) {
+    const h = document.querySelector("h1.page-header-title");
+    if (h) targets.push([h, label(h)]);
+  }
+  targets.forEach(([el, name]) => {
+    if (!name) return;
+    const cur = el.querySelector(":scope > .ms-follow");
+    const on = careerCfg.teams.includes(name);
+    if (cur && cur.dataset.on === String(on) && cur.dataset.name === name) return;
+    const b = careerFollowBtn(on, true);
+    b.dataset.on = String(on); b.dataset.name = name;
+    b.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); careerToggleTeam(name); careerDecorate(); });
+    if (cur) cur.replaceWith(b); else el.appendChild(b);
+  });
+  // players: a star in the lineup lists (the player is found in the match data by name)
+  const players = careerPagePlayers();
+  if (!players.length) return;
+  document.querySelectorAll("td.player-td").forEach((td) => {
+    const clone = td.cloneNode(true);
+    clone.querySelectorAll(".ms-shirt, .ms-follow, svg, i, .player-td-achievements").forEach((x) => x.remove());
+    const txt = careerNorm(clone.textContent);
+    if (!txt) return;
+    const cands = players.filter((p) => txt.includes(careerNorm(p.player_name)));
+    if (!cands.length) return;
+    const card = td.closest(".card");
+    const cardTeam = card ? careerNorm((card.querySelector(":scope > .card-header span") || {}).textContent) : "";
+    const pick = cands.find((p) => cardTeam && careerNorm(p.team).includes(cardTeam.slice(0, 3))) || cands[0];
+    const on = careerCfg.players.some((q) => q.id === pick.player_id);
+    const cur = td.querySelector(":scope .ms-follow");
+    if (cur && cur.dataset.on === String(on) && cur.dataset.pid === pick.player_id) return;
+    const b = careerFollowBtn(on, false);
+    b.dataset.on = String(on); b.dataset.pid = pick.player_id;
+    b.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); careerTogglePlayer(pick.player_id, pick.player_name); careerDecorate(); });
+    if (cur) cur.replaceWith(b); else td.appendChild(b);
+  });
+}
+
+// ----- the page -----
+function careerPage() {
+  if (disabled) return;
+  addEloLink();
+  const here = document.getElementById("ms-career-page");
+  if (here || !eloLoaded || !careerLoaded) return;
+  const main = document.querySelector("main");
+  if (!main) return;
+  document.title = "Career mode | Match Simulator";
+  const link = document.getElementById("ms-career-link");
+  if (link) link.classList.add("active");
+  document.querySelectorAll("#accordionSidenav a.active").forEach((x) => { if (x !== link) x.classList.remove("active"); });
+  main.textContent = "";
+  const header = eloEl("header", "page-header page-header-dark bg-gradient-primary-to-secondary pb-10");
+  header.id = "ms-career-page";
+  const hc = eloEl("div", "container px-4");
+  const hh = eloEl("div", "page-header-content pt-4");
+  const hcol = eloEl("div", "col-auto mt-4");
+  hcol.append(eloEl("h1", "page-header-title", "Career mode"), eloEl("div", "page-header-subtitle", "Follow players and teams: their careers and records, built from the matches you simulate."));
+  hh.appendChild(hcol); hc.appendChild(hh); header.appendChild(hc);
+  const wrap = eloEl("div", "container px-4 mt-n10");
+  main.append(header, wrap);
+  renderCareer(wrap);
+}
+let careerUi = { count: -1, q: "" };
+function careerRefresh() {
+  const hdr = document.getElementById("ms-career-page");
+  const wrap = hdr && hdr.parentElement && hdr.parentElement.querySelector(":scope > .container");
+  const n = Object.keys(careerMatches).length;
+  if (!wrap || n === careerUi.count) return;
+  const act = document.activeElement;
+  if (act && act.tagName === "INPUT" && wrap.contains(act)) return; // do not interrupt typing
+  renderCareer(wrap);
+}
+
+function careerTable(heads, rows, leftCols) {
+  const t = eloEl("table", "table table-sm align-middle");
+  const th = eloEl("thead"), hr = eloEl("tr");
+  heads.forEach((h, i) => hr.appendChild(eloEl("th", i < leftCols ? "" : "text-end", h)));
+  th.appendChild(hr);
+  const tb = eloEl("tbody");
+  rows.forEach((r) => {
+    const tr = eloEl("tr");
+    r.forEach((c, i) => tr.appendChild(eloEl("td", i < leftCols ? "" : "text-end", c)));
+    tb.appendChild(tr);
+  });
+  t.append(th, tb);
+  const w = eloEl("div", "table-responsive");
+  w.appendChild(t);
+  return w;
+}
+function careerTiles(items) {
+  const row = eloEl("div", "row gx-2 mb-3");
+  items.forEach(([label, value]) => {
+    const col = eloEl("div", "col-6 col-md-3 col-lg-2 mb-2");
+    const box = eloEl("div", "border rounded p-2 text-center h-100");
+    box.append(eloEl("div", "fw-600", String(value)), eloEl("div", "text-xs text-muted", label));
+    col.appendChild(box);
+    row.appendChild(col);
+  });
+  return row;
+}
+
+function renderCareer(wrap) {
+  wrap.textContent = "";
+  careerUi.count = Object.keys(careerMatches).length;
+  const list = careerList();
+  const idx = careerIndex(list);
+  const card = eloEl("div", "card mb-4");
+  const body = eloEl("div", "card-body");
+  card.appendChild(body);
+  const redraw = () => renderCareer(wrap);
+
+  const top = eloEl("div", "d-flex flex-wrap align-items-center gap-3 mb-3");
+  const grp = eloEl("div", "btn-group");
+  [["player", "Player career"], ["manager", "Manager mode"]].forEach(([k, t]) => {
+    const b = eloEl("button", "btn btn-sm " + (k === careerCfg.tab ? "btn-primary" : "btn-outline-primary"), t);
+    b.type = "button";
+    b.addEventListener("click", () => { careerCfg.tab = k; careerSaveCfg(); redraw(); });
+    grp.appendChild(b);
+  });
+  top.appendChild(grp);
+  const track = eloEl("div", "form-check form-switch mb-0");
+  const tcb = eloEl("input", "form-check-input");
+  tcb.type = "checkbox"; tcb.id = "ms-career-track"; tcb.checked = featureOn("career");
+  tcb.addEventListener("change", () => {
+    settings.features = Object.assign({}, settings.features, { career: tcb.checked });
+    try { chrome.storage.local.set({ msSettings: settings }); } catch (e) {}
+  });
+  const tl = eloEl("label", "form-check-label", "Collect career data from finished matches");
+  tl.htmlFor = "ms-career-track";
+  track.append(tcb, tl);
+  top.append(track, eloEl("span", "text-xs text-muted", list.length + " matches, " + idx.players.size + " players saved"));
+  body.appendChild(top);
+
+  if (!list.length) {
+    body.appendChild(eloEl("div", "text-muted", featureOn("career")
+      ? "Nothing saved yet. Open a cup page or a finished match and its results are picked up (cups you saw before are read again in the background)."
+      : "Collecting is off. Switch it on above, then open a cup page or a finished match."));
+  }
+
+  // a chooser: followed items as buttons, plus a box to add one
+  const chooser = (kind) => {
+    const isP = kind === "player";
+    const box = eloEl("div", "mb-3");
+    const chips = eloEl("div", "d-flex flex-wrap gap-2 mb-2");
+    const items = isP ? careerCfg.players : careerCfg.teams.map((t) => ({ id: t, name: t }));
+    const sel = isP ? careerCfg.pSel : careerCfg.tSel;
+    items.forEach((it) => {
+      const g = eloEl("div", "btn-group btn-group-sm");
+      const b = eloEl("button", "btn " + (it.id === sel ? "btn-primary" : "btn-outline-primary"), it.name);
+      b.type = "button";
+      b.addEventListener("click", () => { if (isP) careerCfg.pSel = it.id; else careerCfg.tSel = it.id; careerSaveCfg(); redraw(); });
+      const x = eloEl("button", "btn btn-outline-secondary", "×");
+      x.type = "button"; x.title = "Stop following";
+      x.addEventListener("click", () => { if (isP) careerTogglePlayer(it.id, it.name); else careerToggleTeam(it.id); if (isP && careerCfg.pSel === it.id) careerCfg.pSel = ""; if (!isP && careerCfg.tSel === it.id) careerCfg.tSel = ""; careerSaveCfg(); redraw(); });
+      g.append(b, x);
+      chips.appendChild(g);
+    });
+    if (!items.length) chips.appendChild(eloEl("span", "text-muted small", isP ? "No player followed yet. Use the star next to a player in a lineup, or add one here." : "No team followed yet. Use the Manage button next to a team name, or add one here."));
+    box.appendChild(chips);
+    const row = eloEl("div", "d-flex gap-2");
+    const inp = eloEl("input", "form-control form-control-sm");
+    inp.style.maxWidth = "320px";
+    inp.placeholder = isP ? "Search a player..." : "Search a team...";
+    inp.setAttribute("list", "ms-career-" + kind + "-list");
+    const dl = eloEl("datalist");
+    dl.id = "ms-career-" + kind + "-list";
+    if (isP) [...idx.players.values()].sort((a, b) => a.name.localeCompare(b.name)).slice(0, 3000).forEach((p) => { const o = eloEl("option"); o.value = p.name + " (" + p.team + ")"; dl.appendChild(o); });
+    else [...idx.teams.keys()].sort().forEach((t) => { const o = eloEl("option"); o.value = t; dl.appendChild(o); });
+    const add = eloEl("button", "btn btn-sm btn-outline-primary", "Follow");
+    add.type = "button";
+    add.addEventListener("click", () => {
+      const v = inp.value.trim();
+      if (!v) return;
+      if (isP) {
+        const p = [...idx.players.values()].find((q) => q.name + " (" + q.team + ")" === v) || [...idx.players.values()].find((q) => careerNorm(q.name) === careerNorm(v));
+        if (!p) { inp.classList.add("is-invalid"); return; }
+        if (!careerCfg.players.some((q) => q.id === p.id)) careerTogglePlayer(p.id, p.name); else careerCfg.pSel = p.id;
+      } else {
+        const t = [...idx.teams.keys()].find((q) => careerNorm(q) === careerNorm(v));
+        if (!t) { inp.classList.add("is-invalid"); return; }
+        if (!careerCfg.teams.includes(t)) careerToggleTeam(t); else careerCfg.tSel = t;
+      }
+      careerSaveCfg(); redraw();
+    });
+    row.append(inp, dl, add);
+    box.appendChild(row);
+    return box;
+  };
+
+  if (careerCfg.tab === "player") {
+    body.appendChild(chooser("player"));
+    const sel = careerCfg.pSel || (careerCfg.players[0] && careerCfg.players[0].id);
+    if (sel && idx.players.has(sel)) body.appendChild(careerPlayerView(sel, list));
+    else if (sel && careerCfg.players.some((p) => p.id === sel)) body.appendChild(eloEl("div", "text-muted", "No saved match with this player yet."));
+    // leaderboard
+    if (idx.players.size) {
+      body.appendChild(eloEl("h5", "mt-4", "Top players saved"));
+      const all = [...idx.players.values()];
+      const top = all.sort((a, b) => b.g - a.g || b.a - a.a).slice(0, 15);
+      const t = careerTable(["Player", "Team", "Apps", "G", "A", "Avg"], top.map((p) => [p.name, p.team, p.apps, p.g, p.a, p.rn ? (p.rate / p.rn).toFixed(2) : "-"]), 2);
+      t.querySelectorAll("tbody tr").forEach((tr, i) => {
+        tr.style.cursor = "pointer"; tr.title = "Follow this player";
+        tr.addEventListener("click", () => { const p = top[i]; if (!careerCfg.players.some((q) => q.id === p.id)) careerTogglePlayer(p.id, p.name); careerCfg.pSel = p.id; careerSaveCfg(); redraw(); });
+      });
+      body.appendChild(t);
+    }
+  } else {
+    body.appendChild(chooser("manager"));
+    const sel = careerCfg.tSel || careerCfg.teams[0];
+    if (sel) body.appendChild(careerTeamView(sel, list));
+  }
+
+  const act = eloEl("div", "d-flex flex-wrap gap-2 mt-3");
+  const rst = eloEl("button", "btn btn-sm btn-outline-danger", "Delete saved career data");
+  rst.type = "button";
+  rst.addEventListener("click", () => {
+    if (!confirm("Delete all saved career data (players and match results)? The players and teams you follow are kept.")) return;
+    Object.keys(careerMatches).forEach((h) => { careerIgnored[h] = 1; });
+    careerMatches = {};
+    try { chrome.storage.local.remove(CAR_KEY); } catch (e) {}
+    redraw();
+  });
+  act.appendChild(rst);
+  body.appendChild(act);
+  wrap.appendChild(card);
+}
+
+const careerDate = (d) => (d || "").slice(0, 10);
+function careerPlayerView(pid, list) {
+  const box = eloEl("div");
+  const ps = careerPlayerStats(pid, list);
+  const t = ps.total;
+  box.appendChild(eloEl("h4", "mt-2 mb-1", ps.name));
+  box.appendChild(eloEl("div", "text-muted mb-3", [ps.pos, ps.team].filter(Boolean).join(" · ")));
+  box.appendChild(careerTiles([
+    ["Appearances", t.apps], ["Starts", t.starts], ["Minutes", t.min], ["Goals", t.g], ["Assists", t.a],
+    ["Goals + assists", t.g + t.a], ["Goals / game", t.apps ? (t.g / t.apps).toFixed(2) : "0.00"],
+    ["Yellow cards", t.yc], ["Red cards", t.rc], ["Avg rating", t.avg ? t.avg.toFixed(2) : "-"], ["Player of the match", t.motm], ["Trophies", ps.trophies.length],
+  ]));
+  if (ps.trophies.length) {
+    box.appendChild(eloEl("h5", "mt-3", "Trophies"));
+    box.appendChild(careerTable(["Cup", "Season", "Team"], ps.trophies.map((x) => [x.cup, x.season, x.team]), 3));
+  }
+  box.appendChild(eloEl("h5", "mt-3", "Seasons"));
+  box.appendChild(careerTable(["Season", "Team", "Apps", "Min", "G", "A", "YC", "RC", "Avg"], ps.bySeason.map((s0) => [careerSeason(s0.v) || "-", s0.team, s0.apps, s0.min, s0.g, s0.a, s0.yc, s0.rc, s0.avg ? s0.avg.toFixed(2) : "-"]), 2));
+  if (ps.clubs.length > 1) {
+    box.appendChild(eloEl("h5", "mt-3", "Clubs"));
+    box.appendChild(careerTable(["Team", "From", "To", "Apps"], ps.clubs.map((c) => [c.team, careerDate(c.from), careerDate(c.to), c.apps]), 3));
+  }
+  box.appendChild(eloEl("h5", "mt-3", "Latest matches"));
+  box.appendChild(careerTable(["Date", "Competition", "Match", "Min", "Rating", "G", "A"], ps.rows.slice(-15).reverse().map((x) => [
+    careerDate(x.m.d), x.m.cn || "Quick match", x.m.hn + " " + x.m.hg + "-" + x.m.ag + " " + x.m.an, x.r[5], x.r[6] ? x.r[6].toFixed(1) : "-", x.r[7], x.r[8],
+  ]), 3));
+  return box;
+}
+
+function careerTeamView(team, list) {
+  const box = eloEl("div");
+  const ts = careerTeamStats(team, list);
+  const t = ts.tot;
+  box.appendChild(eloEl("h4", "mt-2 mb-1", team));
+  const mgr = eloEl("div", "text-muted mb-3", "Manager: looking up...");
+  box.appendChild(mgr);
+  try {
+    askInfo(team, (info) => { mgr.textContent = info && info.manager ? "Manager: " + info.manager : "Manager: unknown"; });
+  } catch (e) { mgr.textContent = ""; }
+  if (!t.p) { box.appendChild(eloEl("div", "text-muted", "No saved match with this team yet.")); return box; }
+  box.appendChild(careerTiles([
+    ["Played", t.p], ["Won", t.w], ["Drawn", t.d], ["Lost", t.l], ["Win %", Math.round((t.w / t.p) * 100) + "%"],
+    ["Goals for", t.gf], ["Goals against", t.ga], ["Goal difference", (t.gf - t.ga > 0 ? "+" : "") + (t.gf - t.ga)],
+    ["Points / game", ((t.w * 3 + t.d) / t.p).toFixed(2)], ["Trophies", ts.trophies.length],
+    ["Longest unbeaten", ts.bestU], ["Longest winning run", ts.bestW],
+  ]));
+  const bits = [];
+  if (ts.form) bits.push("Form: " + ts.form.split("").join(" "));
+  if (ts.bigW) bits.push("Biggest win: " + ts.bigW.gf + "-" + ts.bigW.ga + " vs " + ts.bigW.opp);
+  if (ts.bigL) bits.push("Biggest defeat: " + ts.bigL.gf + "-" + ts.bigL.ga + " vs " + ts.bigL.opp);
+  if (bits.length) box.appendChild(eloEl("div", "mb-3 small", bits.join("   ·   ")));
+  if (ts.trophies.length) {
+    box.appendChild(eloEl("h5", "mt-3", "Trophies"));
+    box.appendChild(careerTable(["Cup", "Season"], ts.trophies.map((c) => [c.name, careerSeason(c.v)]), 2));
+  }
+  box.appendChild(eloEl("h5", "mt-3", "Competitions"));
+  box.appendChild(careerTable(["Competition", "Season", "P", "W", "D", "L", "GF", "GA", "Result"], ts.cupRows.map((c) => [c.name, careerSeason(c.v) || "-", c.p, c.w, c.d, c.l, c.gf, c.ga, c.result || "-"]), 2));
+  box.appendChild(eloEl("h5", "mt-3", "Latest matches"));
+  box.appendChild(careerTable(["Date", "Competition", "Opponent", "", "Result"], ts.res.slice(-15).reverse().map((x) => [
+    careerDate(x.m.d), x.m.cn || "Quick match", x.opp, x.home ? "H" : "A", x.r + " " + x.gf + "-" + x.ga + (x.shoot ? " (pens " + (x.penWin ? "won" : "lost") + ")" : ""),
+  ]), 3));
+  return box;
+}
