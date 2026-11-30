@@ -2,7 +2,7 @@
   if (window.__msLogosLoaded) return;
   window.__msLogosLoaded = true;
 
-  const REPO = "https://githubusercontent.com";
+  const REPO = "https://github.io";
   const listeners = [];
 
   // Fake chrome.* extension APIs using localStorage and in-page messaging
