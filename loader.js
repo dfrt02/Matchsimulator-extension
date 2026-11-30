@@ -1,11 +1,10 @@
-(async function () {
+(function () {
   if (window.__msLogosLoaded) return;
   window.__msLogosLoaded = true;
 
-  const REPO = "https://github.io";
+  const REPO = "https://jsdelivr.net";
   const listeners = [];
 
-  // Fake chrome.* extension APIs using localStorage and in-page messaging
   window.chrome = window.chrome || {};
   chrome.storage = {
     local: {
@@ -45,9 +44,12 @@
     }
   };
 
-  // Load unmodified background.js first, then content.js
-  const bgCode = await (await fetch(REPO + "/background.js")).text();
-  (0, eval)(bgCode);
-  const contentCode = await (await fetch(REPO + "/content.js")).text();
-  (0, eval)(contentCode);
+  function loadScript(src, next) {
+    const s = document.createElement("script");
+    s.src = src;
+    if (next) s.onload = next;
+    document.head.appendChild(s);
+  }
+
+  loadScript(REPO + "/background.js", () => loadScript(REPO + "/content.js"));
 })();
